@@ -1,4 +1,5 @@
 #include "ModelAssets.h"
+#include "SceneShader.h"
 
 #define NOMINMAX
 #include <windows.h>
@@ -35,7 +36,9 @@ public:
             throw std::runtime_error("Cannot allocate the OpenGL model.");
 
         glBindTexture(GL_TEXTURE_2D, texture_);
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+        constexpr GLenum generateMipmap = 0x8191;
+        glTexParameteri(GL_TEXTURE_2D, generateMipmap, GL_TRUE);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR_MIPMAP_LINEAR);
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
         constexpr GLint clampToEdge = 0x812F;
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, clampToEdge);
@@ -73,13 +76,18 @@ public:
             throw std::runtime_error("Cannot upload the model or texture to OpenGL.");
     }
 
-    void draw() const
+    void draw(float x, float z, float size, float angle) const
     {
+        // У каждого экземпляра своё положение, поворот и размер.
+        glPushMatrix();
+        glTranslatef(x, 0.0f, z);
+        glRotatef(angle, 0.0f, 1.0f, 0.0f);
+        const float scale = size / radius_;
+        glScalef(scale, scale, scale);
         glBindTexture(GL_TEXTURE_2D, texture_);
         glCallList(mesh_);
+        glPopMatrix();
     }
-
-    float radius() const { return radius_; }
 
     void release() const
     {
@@ -95,17 +103,17 @@ private:
     float radius_ = 1.0f;
 };
 
-class Preview
+class Scene
 {
 public:
-    ~Preview()
+    ~Scene()
     {
         if (context_)
         {
             if (wglGetCurrentContext() == context_)
             {
-                for (const auto& model : models_)
-                    model.release();
+                burger_.release();
+                can_.release();
                 wglMakeCurrent(nullptr, nullptr);
             }
             wglDeleteContext(context_);
@@ -123,21 +131,20 @@ public:
         type.lpfnWndProc = windowProc;
         type.hInstance = instance;
         type.hCursor = LoadCursorW(nullptr, IDC_ARROW);
-        type.lpszClassName = L"Lab13ModelPreview";
+        type.lpszClassName = L"Lab13Scene";
         if (!RegisterClassW(&type))
-            throw std::runtime_error("Cannot register the preview window.");
+            throw std::runtime_error("Cannot register the window.");
 
-        window_ = CreateWindowExW(0, type.lpszClassName, L"Lab 13", WS_OVERLAPPEDWINDOW,
+        window_ = CreateWindowExW(0, type.lpszClassName, L"Лабораторная № 13 — Солнечная система", WS_OVERLAPPEDWINDOW,
                                   CW_USEDEFAULT, CW_USEDEFAULT, 960, 720, nullptr, nullptr, instance, this);
         if (!window_)
-            throw std::runtime_error("Cannot open the preview window.");
+            throw std::runtime_error("Cannot open the window.");
         initializeOpenGL();
 
         const auto assets = assetsDirectory();
-        models_[0].upload(lab13::loadModel(assets / "burger.obj", assets / "burger.png"));
-        models_[1].upload(lab13::loadModel(assets / "coca-cola.obj", assets / "coca-cola.png"));
+        burger_.upload(lab13::loadModel(assets / "burger.obj", assets / "burger.png"));
+        can_.upload(lab13::loadModel(assets / "coca-cola.obj", assets / "coca-cola.png"));
         ready_ = true;
-        showModel(0);
         ShowWindow(window_, showCommand);
         UpdateWindow(window_);
 
@@ -173,20 +180,29 @@ private:
         if (!context_ || !wglMakeCurrent(dc_, context_))
             throw std::runtime_error("Cannot start OpenGL.");
 
-        glClearColor(0.10f, 0.12f, 0.16f, 1.0f);
+        glClearColor(0.055f, 0.075f, 0.125f, 1.0f);
         glEnable(GL_DEPTH_TEST);
-        glEnable(GL_TEXTURE_2D);
-        glEnable(GL_NORMALIZE);
-        glEnable(GL_LIGHTING);
-        glEnable(GL_LIGHT0);
-        const GLfloat ambient[]{0.52f, 0.52f, 0.52f, 1.0f};
-        const GLfloat diffuse[]{0.78f, 0.76f, 0.72f, 1.0f};
-        const GLfloat direction[]{-0.4f, 0.8f, 1.0f, 0.0f};
-        const GLfloat white[]{1.0f, 1.0f, 1.0f, 1.0f};
-        glLightModelfv(GL_LIGHT_MODEL_AMBIENT, ambient);
-        glLightfv(GL_LIGHT0, GL_DIFFUSE, diffuse);
-        glLightfv(GL_LIGHT0, GL_POSITION, direction);
-        glMaterialfv(GL_FRONT_AND_BACK, GL_AMBIENT_AND_DIFFUSE, white);
+        useSceneShader();
+    }
+
+    void drawScene() const
+    {
+        burger_.draw(0.0f, 0.0f, 1.25f, -18.0f);
+
+        // Стартовые позиции в плоскости XZ. Все пять банок используют одну модель.
+        struct Can
+        {
+            float x, z, size;
+        };
+        constexpr Can cans[] = {
+            {-2.8f,  0.5f, 0.72f},
+            {-1.6f, -2.9f, 0.68f},
+            { 1.6f, -2.9f, 0.76f},
+            { 2.8f,  0.5f, 0.64f},
+            { 0.0f,  3.2f, 0.60f},
+        };
+        for (const auto& can : cans)
+            can_.draw(can.x, can.z, can.size, 0.0f);
     }
 
     void draw() const
@@ -199,34 +215,21 @@ private:
             return;
 
         const double aspect = static_cast<double>(width) / height;
-        const double halfHeight = 0.36 * std::max(1.0, 1.0 / aspect);
+        // Ортографическая камера сохраняет размер объектов при движении в глубину.
+        const double halfHeight = std::max(2.85, 3.85 / aspect) / zoom_;
+        const double halfWidth = halfHeight * aspect;
         glViewport(0, 0, width, height);
         glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
         glMatrixMode(GL_PROJECTION);
         glLoadIdentity();
-        glFrustum(-halfHeight * aspect, halfHeight * aspect, -halfHeight, halfHeight, 1.0, 30.0);
+        glOrtho(-halfWidth, halfWidth, -halfHeight, halfHeight, 1.0, 30.0);
         glMatrixMode(GL_MODELVIEW);
         glLoadIdentity();
-        glTranslatef(0.0f, 0.0f, -4.4f / zoom_);
+        glTranslatef(0.0f, 0.0f, -9.0f);
         glRotatef(pitch_, 1.0f, 0.0f, 0.0f);
         glRotatef(yaw_, 0.0f, 1.0f, 0.0f);
-        const auto& model = models_[selected_];
-        const float scale = 1.0f / model.radius();
-        glScalef(scale, scale, scale);
-        model.draw();
+        drawScene();
         SwapBuffers(dc_);
-    }
-
-    void showModel(std::size_t index)
-    {
-        selected_ = index;
-        yaw_ = index == 0 ? -18.0f : 0.0f;
-        pitch_ = index == 0 ? 25.0f : 18.0f;
-        zoom_ = 1.0f;
-        std::wstring title = index == 0 ? L"Бургер" : L"Банка Coca-Cola";
-        title += L" — 1 / 2: модель  |  ЛКМ: поворот  |  Колесо: масштаб";
-        SetWindowTextW(window_, title.c_str());
-        InvalidateRect(window_, nullptr, FALSE);
     }
 
     static LRESULT CALLBACK windowProc(HWND window, UINT message, WPARAM wParam, LPARAM lParam)
@@ -236,9 +239,9 @@ private:
             const auto* create = reinterpret_cast<const CREATESTRUCTW*>(lParam);
             SetWindowLongPtrW(window, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(create->lpCreateParams));
         }
-        auto* preview = reinterpret_cast<Preview*>(GetWindowLongPtrW(window, GWLP_USERDATA));
-        if (preview)
-            return preview->handleMessage(window, message, wParam, lParam);
+        auto* scene = reinterpret_cast<Scene*>(GetWindowLongPtrW(window, GWLP_USERDATA));
+        if (scene)
+            return scene->handleMessage(window, message, wParam, lParam);
         return DefWindowProcW(window, message, wParam, lParam);
     }
 
@@ -258,20 +261,8 @@ private:
             InvalidateRect(window, nullptr, FALSE);
             return 0;
         case WM_KEYDOWN:
-            switch (wParam)
+            if (wParam == VK_ESCAPE)
             {
-            case '1':
-            case VK_NUMPAD1:
-                showModel(0);
-                return 0;
-            case '2':
-            case VK_NUMPAD2:
-                showModel(1);
-                return 0;
-            case VK_TAB:
-                showModel(1 - selected_);
-                return 0;
-            case VK_ESCAPE:
                 PostQuitMessage(0);
                 return 0;
             }
@@ -309,11 +300,11 @@ private:
     HWND window_ = nullptr;
     HDC dc_ = nullptr;
     HGLRC context_ = nullptr;
-    std::array<RenderModel, 2> models_;
+    RenderModel burger_;
+    RenderModel can_;
     bool ready_ = false;
-    std::size_t selected_ = 0;
     float yaw_ = 0.0f;
-    float pitch_ = 0.0f;
+    float pitch_ = 36.0f;
     float zoom_ = 1.0f;
     POINT lastMouse_{};
 };
@@ -323,7 +314,7 @@ void reportError(const char* message)
     const int size = MultiByteToWideChar(CP_UTF8, 0, message, -1, nullptr, 0);
     if (size <= 0)
     {
-        MessageBoxW(nullptr, L"Не удалось открыть просмотр моделей.", L"Lab 13", MB_OK | MB_ICONERROR);
+        MessageBoxW(nullptr, L"Не удалось открыть сцену.", L"Lab 13", MB_OK | MB_ICONERROR);
         return;
     }
     std::wstring text(static_cast<std::size_t>(size), L'\0');
@@ -336,8 +327,8 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int showCommand)
 {
     try
     {
-        Preview preview;
-        return preview.run(instance, showCommand);
+        Scene scene;
+        return scene.run(instance, showCommand);
     }
     catch (const std::exception& error)
     {
