@@ -4,15 +4,16 @@
 #define NOMINMAX
 #include <windows.h>
 #include <windowsx.h>
-#include <GL/gl.h>
 
 #include <algorithm>
 #include <array>
 #include <chrono>
 #include <cmath>
+#include <cstddef>
 #include <filesystem>
 #include <stdexcept>
 #include <string>
+#include <vector>
 
 namespace
 {
@@ -28,32 +29,58 @@ std::filesystem::path assetsDirectory()
     return std::filesystem::path(executable).parent_path() / "assets";
 }
 
+HGLRC createCoreContext(HDC dc)
+{
+    // Временный контекст нужен только для получения функции WGL.
+    HGLRC temporary = wglCreateContext(dc);
+    if (!temporary || !wglMakeCurrent(dc, temporary))
+    {
+        if (temporary)
+            wglDeleteContext(temporary);
+        throw std::runtime_error("Cannot initialize WGL.");
+    }
+
+    using CreateContext = HGLRC (WINAPI*)(HDC, HGLRC, const int*);
+    auto create = reinterpret_cast<CreateContext>(wglGetProcAddress("wglCreateContextAttribsARB"));
+    constexpr int WGL_CONTEXT_MAJOR_VERSION_ARB = 0x2091;
+    constexpr int WGL_CONTEXT_MINOR_VERSION_ARB = 0x2092;
+    constexpr int WGL_CONTEXT_PROFILE_MASK_ARB = 0x9126;
+    constexpr int WGL_CONTEXT_CORE_PROFILE_BIT_ARB = 0x0001;
+    const int attributes[] = {
+        WGL_CONTEXT_MAJOR_VERSION_ARB, 3,
+        WGL_CONTEXT_MINOR_VERSION_ARB, 3,
+        WGL_CONTEXT_PROFILE_MASK_ARB, WGL_CONTEXT_CORE_PROFILE_BIT_ARB,
+        0
+    };
+    HGLRC core = create ? create(dc, nullptr, attributes) : nullptr;
+    wglMakeCurrent(nullptr, nullptr);
+    wglDeleteContext(temporary);
+
+    if (!core || !wglMakeCurrent(dc, core))
+    {
+        if (core)
+            wglDeleteContext(core);
+        throw std::runtime_error("OpenGL 3.3 Core Profile is required.");
+    }
+    return core;
+}
+
+struct GpuVertex
+{
+    std::array<float, 3> position;
+    std::array<float, 2> uv;
+    std::array<float, 3> normal;
+};
+
 class RenderModel
 {
 public:
     void upload(const lab13::ModelAsset& asset)
     {
-        mesh_ = glGenLists(1);
-        glGenTextures(1, &texture_);
-        if (!mesh_ || !texture_)
-            throw std::runtime_error("Cannot allocate the OpenGL model.");
-
-        glBindTexture(GL_TEXTURE_2D, texture_);
-        constexpr GLenum generateMipmap = 0x8191;
-        glTexParameteri(GL_TEXTURE_2D, generateMipmap, GL_TRUE);
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR_MIPMAP_LINEAR);
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
-        constexpr GLint clampToEdge = 0x812F;
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, clampToEdge);
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, clampToEdge);
-        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, static_cast<GLsizei>(asset.texture.width),
-                     static_cast<GLsizei>(asset.texture.height), 0, GL_RGBA, GL_UNSIGNED_BYTE,
-                     asset.texture.pixels.data());
-
-        float radiusSquared = 0.0f;
-        glNewList(mesh_, GL_COMPILE);
-        glBegin(GL_TRIANGLES);
         const auto& vertices = asset.vertices;
+        std::vector<GpuVertex> mesh;
+        mesh.reserve(vertices.size());
+        float radiusSquared = 0.0f;
         for (std::size_t i = 0; i < vertices.size(); i += 3)
         {
             const auto& a = vertices[i].position;
@@ -61,48 +88,76 @@ public:
             const auto& c = vertices[i + 2].position;
             const std::array<float, 3> ab{b[0] - a[0], b[1] - a[1], b[2] - a[2]};
             const std::array<float, 3> ac{c[0] - a[0], c[1] - a[1], c[2] - a[2]};
-            glNormal3f(ab[1] * ac[2] - ab[2] * ac[1], ab[2] * ac[0] - ab[0] * ac[2],
-                       ab[0] * ac[1] - ab[1] * ac[0]);
+            const std::array<float, 3> normal{
+                ab[1] * ac[2] - ab[2] * ac[1],
+                ab[2] * ac[0] - ab[0] * ac[2],
+                ab[0] * ac[1] - ab[1] * ac[0]
+            };
             for (std::size_t corner = i; corner < i + 3; ++corner)
             {
                 const auto& vertex = vertices[corner];
                 const auto& p = vertex.position;
                 radiusSquared = std::max(radiusSquared, p[0] * p[0] + p[1] * p[1] + p[2] * p[2]);
-                glTexCoord2fv(vertex.uv.data());
-                glVertex3fv(p.data());
+                mesh.push_back({p, vertex.uv, normal});
             }
         }
-        glEnd();
-        glEndList();
         radius_ = std::max(std::sqrt(radiusSquared), 0.001f);
+        vertexCount_ = static_cast<GLsizei>(mesh.size());
+
+        glGenVertexArrays(1, &vao_);
+        glBindVertexArray(vao_);
+        glGenBuffers(1, &vbo_);
+        glBindBuffer(GL_ARRAY_BUFFER, vbo_);
+        glBufferData(GL_ARRAY_BUFFER, mesh.size() * sizeof(GpuVertex), mesh.data(), GL_STATIC_DRAW);
+
+        glEnableVertexAttribArray(0);
+        glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, sizeof(GpuVertex), nullptr);
+        glEnableVertexAttribArray(1);
+        glVertexAttribPointer(1, 2, GL_FLOAT, GL_FALSE, sizeof(GpuVertex),
+                              reinterpret_cast<void*>(offsetof(GpuVertex, uv)));
+        glEnableVertexAttribArray(2);
+        glVertexAttribPointer(2, 3, GL_FLOAT, GL_FALSE, sizeof(GpuVertex),
+                              reinterpret_cast<void*>(offsetof(GpuVertex, normal)));
+        glBindVertexArray(0);
+
+        glGenTextures(1, &texture_);
+        glBindTexture(GL_TEXTURE_2D, texture_);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR_MIPMAP_LINEAR);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, static_cast<GLsizei>(asset.texture.width),
+                     static_cast<GLsizei>(asset.texture.height), 0, GL_RGBA, GL_UNSIGNED_BYTE,
+                     asset.texture.pixels.data());
+        glGenerateMipmap(GL_TEXTURE_2D);
         if (glGetError() != GL_NO_ERROR)
             throw std::runtime_error("Cannot upload the model or texture to OpenGL.");
     }
 
-    void draw(float x, float z, float size, float angle) const
+    void draw(const SceneShader& shader, float x, float z, float size, float angle) const
     {
-        // У каждого экземпляра своё положение, поворот и размер.
-        glPushMatrix();
-        glTranslatef(x, 0.0f, z);
-        glRotatef(angle, 0.0f, 1.0f, 0.0f);
-        const float scale = size / radius_;
-        glScalef(scale, scale, scale);
+        const auto model = lab13::translate(x, 0.0f, z) * lab13::rotateY(angle) * lab13::scale(size / radius_);
+        shader.setModel(model);
         glBindTexture(GL_TEXTURE_2D, texture_);
-        glCallList(mesh_);
-        glPopMatrix();
+        glBindVertexArray(vao_);
+        glDrawArrays(GL_TRIANGLES, 0, vertexCount_);
     }
 
     void release() const
     {
-        if (mesh_)
-            glDeleteLists(mesh_, 1);
+        if (vao_)
+            glDeleteVertexArrays(1, &vao_);
+        if (vbo_)
+            glDeleteBuffers(1, &vbo_);
         if (texture_)
             glDeleteTextures(1, &texture_);
     }
 
 private:
-    GLuint mesh_ = 0;
+    GLuint vao_ = 0;
+    GLuint vbo_ = 0;
     GLuint texture_ = 0;
+    GLsizei vertexCount_ = 0;
     float radius_ = 1.0f;
 };
 
@@ -117,6 +172,7 @@ public:
             {
                 burger_.release();
                 can_.release();
+                shader_.release();
                 wglMakeCurrent(nullptr, nullptr);
             }
             wglDeleteContext(context_);
@@ -182,33 +238,39 @@ private:
         if (!chosen || !SetPixelFormat(dc_, chosen, &format))
             throw std::runtime_error("Cannot set the OpenGL pixel format.");
 
-        context_ = wglCreateContext(dc_);
-        if (!context_ || !wglMakeCurrent(dc_, context_))
-            throw std::runtime_error("Cannot start OpenGL.");
+        context_ = createCoreContext(dc_);
+        if (!gladLoaderLoadGL() || !GLAD_GL_VERSION_3_3)
+            throw std::runtime_error("Cannot load OpenGL 3.3.");
 
+        GLint profile = 0, major = 0, minor = 0;
+        glGetIntegerv(GL_CONTEXT_PROFILE_MASK, &profile);
+        glGetIntegerv(GL_MAJOR_VERSION, &major);
+        glGetIntegerv(GL_MINOR_VERSION, &minor);
+        if (!(profile & GL_CONTEXT_CORE_PROFILE_BIT))
+            throw std::runtime_error("OpenGL Core Profile is required.");
+
+        const std::wstring title = L"Лабораторная № 13 — Солнечная система | OpenGL " +
+            std::to_wstring(major) + L"." + std::to_wstring(minor) + L" Core | GLSL 330";
+        SetWindowTextW(window_, title.c_str());
+
+        glActiveTexture(GL_TEXTURE0);
         glClearColor(0.055f, 0.075f, 0.125f, 1.0f);
         glEnable(GL_DEPTH_TEST);
-        useSceneShader();
+        shader_.initialize();
     }
 
     void drawScene(float time) const
     {
-        // Самый большой объект — бургер — в центре, он вращается вокруг оси Y.
-        burger_.draw(0.0f, 0.0f, 1.25f, time * 24.0f);
+        burger_.draw(shader_, 0.0f, 0.0f, 1.25f, time * 24.0f);
 
-        // Каждая банка — отдельная планета: свои размер, орбита, скорость и фаза.
-        // Геометрия и текстура у всех банок общие (один RenderModel).
         struct OrbitBody
         {
-            float orbitRadius; // радиус круговой орбиты в плоскости XZ
-            float size;        // радиус экземпляра модели
-            float orbitSpeed;  // угловая скорость, рад/с; знак задаёт направление
+            float orbitRadius;
+            float size;
+            float orbitSpeed;
             float initialAngle;
-            float spinSpeed;   // вращение вокруг собственной оси, град/с
+            float spinSpeed;
         };
-        // Радиусы соседних орбит отличаются больше суммы размеров соседних банок,
-        // поэтому орбиты не пересекаются и банки не пролетают друг через друга.
-        // Внутренняя орбита также не задевает бургер (его радиус 1.25).
         constexpr OrbitBody bodies[] = {
             {1.81f, 0.44f,  0.72f, 0.0f,  95.0f},
             {2.67f, 0.36f, -0.55f, 2.1f, -75.0f},
@@ -222,7 +284,7 @@ private:
                 static_cast<double>(body.orbitSpeed) * time;
             const float x = static_cast<float>(std::cos(angle)) * body.orbitRadius;
             const float z = static_cast<float>(std::sin(angle)) * body.orbitRadius;
-            can_.draw(x, z, body.size, time * body.spinSpeed);
+            can_.draw(shader_, x, z, body.size, time * body.spinSpeed);
         }
     }
 
@@ -235,21 +297,15 @@ private:
         if (!ready_ || width < 1 || height < 1)
             return;
 
-        const double aspect = static_cast<double>(width) / height;
-        // Ортографическая камера сохраняет размер объектов при движении в глубину.
-        // 5.55 — самый большой радиус орбиты (5.07) плюс размер внешней банки (0.38) с запасом.
-        const double halfHeight = std::max(5.55, 5.55 / aspect) / zoom_;
-        const double halfWidth = halfHeight * aspect;
+        const float aspect = static_cast<float>(width) / height;
+        const float orbitHeight = 5.07f * std::abs(std::sin(lab13::radians(pitch_))) + 0.48f;
+        const float halfHeight = std::max({3.6f, orbitHeight, 5.55f / aspect}) / zoom_;
+        const float halfWidth = halfHeight * aspect;
         glViewport(0, 0, width, height);
         glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
-        glMatrixMode(GL_PROJECTION);
-        glLoadIdentity();
-        glOrtho(-halfWidth, halfWidth, -halfHeight, halfHeight, 1.0, 30.0);
-        glMatrixMode(GL_MODELVIEW);
-        glLoadIdentity();
-        glTranslatef(0.0f, 0.0f, -9.0f);
-        glRotatef(pitch_, 1.0f, 0.0f, 0.0f);
-        glRotatef(yaw_, 0.0f, 1.0f, 0.0f);
+        const auto projection = lab13::ortho(halfWidth, halfHeight, 1.0f, 30.0f);
+        const auto view = lab13::translate(0.0f, 0.0f, -9.0f) * lab13::rotateX(pitch_) * lab13::rotateY(yaw_);
+        shader_.setCamera(view, projection);
         const float time = static_cast<float>(
             std::chrono::duration<double>(std::chrono::steady_clock::now() - startTime_).count());
         drawScene(time);
@@ -332,6 +388,7 @@ private:
     HWND window_ = nullptr;
     HDC dc_ = nullptr;
     HGLRC context_ = nullptr;
+    SceneShader shader_;
     RenderModel burger_;
     RenderModel can_;
     std::chrono::steady_clock::time_point startTime_ = std::chrono::steady_clock::now();

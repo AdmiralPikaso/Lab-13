@@ -1,105 +1,105 @@
 #include "SceneShader.h"
 
-#include <windows.h>
-#include <GL/gl.h>
-
 #include <stdexcept>
 #include <string>
 
 namespace
 {
-constexpr const char* vertexSource = R"(
-#version 120
-varying vec2 uv;
-varying vec3 normal;
+constexpr const char* vertexSource = R"(#version 330 core
+layout(location = 0) in vec3 position;
+layout(location = 1) in vec2 texCoord;
+layout(location = 2) in vec3 normal;
+
+uniform mat4 model;
+uniform mat4 view;
+uniform mat4 projection;
+
+out vec2 uv;
+out vec3 viewNormal;
 
 void main()
 {
-    gl_Position = gl_ModelViewProjectionMatrix * gl_Vertex;
-    uv = gl_MultiTexCoord0.xy;
-    normal = gl_NormalMatrix * gl_Normal;
+    mat4 modelView = view * model;
+    gl_Position = projection * modelView * vec4(position, 1.0);
+    uv = texCoord;
+    viewNormal = transpose(inverse(mat3(modelView))) * normal;
 }
 )";
 
-constexpr const char* fragmentSource = R"(
-#version 120
+constexpr const char* fragmentSource = R"(#version 330 core
+in vec2 uv;
+in vec3 viewNormal;
 uniform sampler2D modelTexture;
-varying vec2 uv;
-varying vec3 normal;
+out vec4 fragColor;
 
 void main()
 {
-    vec3 color = texture2D(modelTexture, uv).rgb;
+    vec3 color = texture(modelTexture, uv).rgb;
     vec3 light = normalize(vec3(-0.4, 0.8, 1.0));
-    float diffuse = max(dot(normalize(normal), light), 0.0);
-    gl_FragColor = vec4(color * (0.50 + 0.65 * diffuse), 1.0);
+    float diffuse = max(dot(normalize(viewNormal), light), 0.0);
+    fragColor = vec4(color * (0.50 + 0.65 * diffuse), 1.0);
 }
 )";
-
-// Windows gl.h содержит только OpenGL 1.1. Функции GLSL получаем из драйвера.
-template<typename Function>
-Function* loadGL(const char* name)
-{
-    auto address = wglGetProcAddress(name);
-    if (!address)
-        throw std::runtime_error(std::string("OpenGL 2.1 required: ") + name);
-    return reinterpret_cast<Function*>(address);
-}
 
 void attachShader(GLuint program, GLenum type, const char* source)
 {
-    const auto create = loadGL<GLuint(GLenum)>("glCreateShader");
-    const auto setSource = loadGL<void(GLuint, GLsizei, const char**, const GLint*)>("glShaderSource");
-    const auto compile = loadGL<void(GLuint)>("glCompileShader");
-    const auto attach = loadGL<void(GLuint, GLuint)>("glAttachShader");
-    const auto deleteShader = loadGL<void(GLuint)>("glDeleteShader");
-    const auto getStatus = loadGL<void(GLuint, GLenum, GLint*)>("glGetShaderiv");
-    const auto getLog = loadGL<void(GLuint, GLsizei, GLsizei*, char*)>("glGetShaderInfoLog");
+    const GLuint shader = glCreateShader(type);
+    glShaderSource(shader, 1, &source, nullptr);
+    glCompileShader(shader);
 
-    const GLuint shader = create(type);
-    setSource(shader, 1, &source, nullptr);
-    compile(shader);
-    constexpr GLenum compileStatus = 0x8B81;
     GLint success = 0;
-    getStatus(shader, compileStatus, &success);
+    glGetShaderiv(shader, GL_COMPILE_STATUS, &success);
     if (!success)
     {
-        char log[1024]{};
-        getLog(shader, sizeof(log), nullptr, log);
-        deleteShader(shader);
+        char log[2048]{};
+        glGetShaderInfoLog(shader, sizeof(log), nullptr, log);
+        glDeleteShader(shader);
         throw std::runtime_error(std::string("Shader compilation failed: ") + log);
     }
-    attach(program, shader);
-    deleteShader(shader);
+    glAttachShader(program, shader);
+    glDeleteShader(shader);
 }
 }
 
-void useSceneShader()
+void SceneShader::initialize()
 {
-    const auto create = loadGL<GLuint()>("glCreateProgram");
-    const auto link = loadGL<void(GLuint)>("glLinkProgram");
-    const auto getStatus = loadGL<void(GLuint, GLenum, GLint*)>("glGetProgramiv");
-    const auto getLog = loadGL<void(GLuint, GLsizei, GLsizei*, char*)>("glGetProgramInfoLog");
-    const auto use = loadGL<void(GLuint)>("glUseProgram");
-    const auto deleteProgram = loadGL<void(GLuint)>("glDeleteProgram");
+    program_ = glCreateProgram();
+    attachShader(program_, GL_VERTEX_SHADER, vertexSource);
+    attachShader(program_, GL_FRAGMENT_SHADER, fragmentSource);
+    glLinkProgram(program_);
 
-    constexpr GLenum vertexShader = 0x8B31;
-    constexpr GLenum fragmentShader = 0x8B30;
-    constexpr GLenum linkStatus = 0x8B82;
-    const GLuint program = create();
-    attachShader(program, vertexShader, vertexSource);
-    attachShader(program, fragmentShader, fragmentSource);
-    link(program);
     GLint success = 0;
-    getStatus(program, linkStatus, &success);
+    glGetProgramiv(program_, GL_LINK_STATUS, &success);
     if (!success)
     {
-        char log[1024]{};
-        getLog(program, sizeof(log), nullptr, log);
-        deleteProgram(program);
+        char log[2048]{};
+        glGetProgramInfoLog(program_, sizeof(log), nullptr, log);
         throw std::runtime_error(std::string("Shader link failed: ") + log);
     }
-    use(program);
-    // Активная программа останется доступной до закрытия контекста.
-    deleteProgram(program);
+
+    glUseProgram(program_);
+    modelLocation_ = glGetUniformLocation(program_, "model");
+    viewLocation_ = glGetUniformLocation(program_, "view");
+    projectionLocation_ = glGetUniformLocation(program_, "projection");
+    glUniform1i(glGetUniformLocation(program_, "modelTexture"), 0);
+}
+
+void SceneShader::setCamera(const lab13::Mat4& view, const lab13::Mat4& projection) const
+{
+    glUniformMatrix4fv(viewLocation_, 1, GL_FALSE, view.values.data());
+    glUniformMatrix4fv(projectionLocation_, 1, GL_FALSE, projection.values.data());
+}
+
+void SceneShader::setModel(const lab13::Mat4& model) const
+{
+    glUniformMatrix4fv(modelLocation_, 1, GL_FALSE, model.values.data());
+}
+
+void SceneShader::release() const
+{
+    if (program_)
+    {
+        glUseProgram(0);
+        glDeleteProgram(program_);
+    }
 }

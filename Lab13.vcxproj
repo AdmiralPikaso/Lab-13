@@ -32,6 +32,7 @@
   </PropertyGroup>
   <ItemDefinitionGroup>
     <ClCompile>
+      <AdditionalIncludeDirectories>$(ProjectDir)third_party\glad\include;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
       <WarningLevel>Level4</WarningLevel>
       <LanguageStandard>stdcpp17</LanguageStandard>
       <ConformanceMode>true</ConformanceMode>
@@ -45,6 +46,8 @@
   </ItemDefinitionGroup>
   <ItemGroup>
     <ClCompile Include="main.cpp" />
+    <ClCompile Include="third_party\glad\src\gl.c" />
+    <ClInclude Include="Matrix.h" />
     <ClCompile Include="ModelAssets.cpp" />
     <ClCompile Include="SceneShader.cpp" />
     <ClInclude Include="ModelAssets.h" />
