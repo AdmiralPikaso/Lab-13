@@ -8,6 +8,7 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cmath>
 #include <filesystem>
 #include <stdexcept>
@@ -15,6 +16,8 @@
 
 namespace
 {
+constexpr UINT_PTR animationTimer = 1;
+
 std::filesystem::path assetsDirectory()
 {
     std::wstring executable(32768, L'\0');
@@ -144,6 +147,9 @@ public:
         const auto assets = assetsDirectory();
         burger_.upload(lab13::loadModel(assets / "burger.obj", assets / "burger.png"));
         can_.upload(lab13::loadModel(assets / "coca-cola.obj", assets / "coca-cola.png"));
+        startTime_ = std::chrono::steady_clock::now();
+        if (!SetTimer(window_, animationTimer, 16, nullptr))
+            throw std::runtime_error("Cannot start the animation timer.");
         ready_ = true;
         ShowWindow(window_, showCommand);
         UpdateWindow(window_);
@@ -185,24 +191,39 @@ private:
         useSceneShader();
     }
 
-    void drawScene() const
+    void drawScene(float time) const
     {
-        burger_.draw(0.0f, 0.0f, 1.25f, -18.0f);
+        // Самый большой объект — бургер — в центре, он вращается вокруг оси Y.
+        burger_.draw(0.0f, 0.0f, 1.25f, time * 24.0f);
 
-        // Стартовые позиции в плоскости XZ. Все пять банок используют одну модель.
-        struct Can
+        // Каждая банка — отдельная планета: свои размер, орбита, скорость и фаза.
+        // Геометрия и текстура у всех банок общие (один RenderModel).
+        struct OrbitBody
         {
-            float x, z, size;
+            float orbitRadius; // радиус круговой орбиты в плоскости XZ
+            float size;        // радиус экземпляра модели
+            float orbitSpeed;  // угловая скорость, рад/с; знак задаёт направление
+            float initialAngle;
+            float spinSpeed;   // вращение вокруг собственной оси, град/с
         };
-        constexpr Can cans[] = {
-            {-2.8f,  0.5f, 0.72f},
-            {-1.6f, -2.9f, 0.68f},
-            { 1.6f, -2.9f, 0.76f},
-            { 2.8f,  0.5f, 0.64f},
-            { 0.0f,  3.2f, 0.60f},
+        // Радиусы соседних орбит отличаются больше суммы размеров соседних банок,
+        // поэтому орбиты не пересекаются и банки не пролетают друг через друга.
+        // Внутренняя орбита также не задевает бургер (его радиус 1.25).
+        constexpr OrbitBody bodies[] = {
+            {1.81f, 0.44f,  0.72f, 0.0f,  95.0f},
+            {2.67f, 0.36f, -0.55f, 2.1f, -75.0f},
+            {3.51f, 0.42f,  0.43f, 4.0f,  68.0f},
+            {4.31f, 0.32f, -0.34f, 1.1f, -110.0f},
+            {5.07f, 0.38f,  0.28f, 5.2f,  60.0f},
         };
-        for (const auto& can : cans)
-            can_.draw(can.x, can.z, can.size, 0.0f);
+        for (const auto& body : bodies)
+        {
+            const double angle = static_cast<double>(body.initialAngle) +
+                static_cast<double>(body.orbitSpeed) * time;
+            const float x = static_cast<float>(std::cos(angle)) * body.orbitRadius;
+            const float z = static_cast<float>(std::sin(angle)) * body.orbitRadius;
+            can_.draw(x, z, body.size, time * body.spinSpeed);
+        }
     }
 
     void draw() const
@@ -216,7 +237,8 @@ private:
 
         const double aspect = static_cast<double>(width) / height;
         // Ортографическая камера сохраняет размер объектов при движении в глубину.
-        const double halfHeight = std::max(2.85, 3.85 / aspect) / zoom_;
+        // 5.55 — самый большой радиус орбиты (5.07) плюс размер внешней банки (0.38) с запасом.
+        const double halfHeight = std::max(5.55, 5.55 / aspect) / zoom_;
         const double halfWidth = halfHeight * aspect;
         glViewport(0, 0, width, height);
         glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
@@ -228,7 +250,9 @@ private:
         glTranslatef(0.0f, 0.0f, -9.0f);
         glRotatef(pitch_, 1.0f, 0.0f, 0.0f);
         glRotatef(yaw_, 0.0f, 1.0f, 0.0f);
-        drawScene();
+        const float time = static_cast<float>(
+            std::chrono::duration<double>(std::chrono::steady_clock::now() - startTime_).count());
+        drawScene(time);
         SwapBuffers(dc_);
     }
 
@@ -267,6 +291,14 @@ private:
                 return 0;
             }
             break;
+        case WM_TIMER:
+            if (wParam == animationTimer)
+            {
+                InvalidateRect(window, nullptr, FALSE);
+                UpdateWindow(window);
+                return 0;
+            }
+            break;
         case WM_LBUTTONDOWN:
             SetCapture(window);
             lastMouse_ = {GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
@@ -302,6 +334,7 @@ private:
     HGLRC context_ = nullptr;
     RenderModel burger_;
     RenderModel can_;
+    std::chrono::steady_clock::time_point startTime_ = std::chrono::steady_clock::now();
     bool ready_ = false;
     float yaw_ = 0.0f;
     float pitch_ = 36.0f;
