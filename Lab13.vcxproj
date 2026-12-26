@@ -52,6 +52,7 @@
     <ClCompile Include="SceneShader.cpp" />
     <ClInclude Include="ModelAssets.h" />
     <ClInclude Include="SceneShader.h" />
+    <ClInclude Include="third_party\stb_image.h" />
     <Content Include="assets\burger.obj;assets\burger.png;assets\coca-cola.obj;assets\coca-cola.png">
       <TargetPath>assets\%(Filename)%(Extension)</TargetPath>
       <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>

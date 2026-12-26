@@ -31,7 +31,7 @@
 
 ## Подключение
 
-Добавьте `ModelAssets.cpp` и `ModelAssets.h` в проект Visual Studio на C++17 или новее. Текстуры декодирует Windows Imaging Component. MSVC автоматически подключит библиотеки Windows SDK из исходника.
+Для подключения загрузчика в проект на C++17 добавьте `ModelAssets.cpp`, `ModelAssets.h` и папку `third_party`. Текстуры декодирует [stb_image 2.30](https://github.com/nothings/stb/blob/master/stb_image.h). Заголовок с лицензией уже включён в проект, реализация компилируется в `ModelAssets.cpp`.
 
 ```cpp
 #include "ModelAssets.h"

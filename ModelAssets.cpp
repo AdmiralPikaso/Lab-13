@@ -1,9 +1,8 @@
 #include "ModelAssets.h"
 
-#define NOMINMAX
-#include <windows.h>
-#include <wincodec.h>
-#include <wrl/client.h>
+#define STB_IMAGE_IMPLEMENTATION
+#define STBI_NO_STDIO
+#include "third_party/stb_image.h"
 
 #include <algorithm>
 #include <charconv>
@@ -11,13 +10,11 @@
 #include <fstream>
 #include <limits>
 #include <locale>
+#include <memory>
 #include <sstream>
 #include <stdexcept>
 #include <string>
 #include <string_view>
-
-#pragma comment(lib, "ole32.lib")
-#pragma comment(lib, "windowscodecs.lib")
 
 namespace lab13
 {
@@ -45,42 +42,6 @@ std::size_t objIndex(std::string_view token, std::size_t count)
     return static_cast<std::size_t>(index);
 }
 
-using Microsoft::WRL::ComPtr;
-
-void check(HRESULT result, const char* operation)
-{
-    if (FAILED(result))
-    {
-        std::ostringstream error;
-        error << operation << " (HRESULT 0x" << std::hex << static_cast<unsigned long>(result) << ')';
-        throw std::runtime_error(error.str());
-    }
-}
-
-class ComScope
-{
-public:
-    ComScope()
-    {
-        const HRESULT result = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
-        if (result == RPC_E_CHANGED_MODE)
-            return; // The calling thread already initialized COM in another apartment.
-        check(result, "cannot initialize COM");
-        initialized_ = true;
-    }
-
-    ~ComScope()
-    {
-        if (initialized_)
-            CoUninitialize();
-    }
-
-    ComScope(const ComScope&) = delete;
-    ComScope& operator=(const ComScope&) = delete;
-
-private:
-    bool initialized_ = false;
-};
 }
 
 std::vector<Vertex> loadObj(const std::filesystem::path& path)
@@ -166,39 +127,38 @@ TextureImage loadTexture(const std::filesystem::path& path)
 {
     try
     {
-        const ComScope com;
-        ComPtr<IWICImagingFactory> factory;
-        check(CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER,
-                               IID_PPV_ARGS(factory.GetAddressOf())), "cannot create image factory");
+        std::ifstream input(path, std::ios::binary | std::ios::ate);
+        if (!input)
+            throw std::runtime_error("cannot open texture");
+        const std::streamoff length = input.tellg();
+        if (length <= 0 || length > std::numeric_limits<int>::max())
+            throw std::runtime_error("unsupported texture file size");
 
-        ComPtr<IWICBitmapDecoder> decoder;
-        check(factory->CreateDecoderFromFilename(path.c_str(), nullptr, GENERIC_READ,
-                                                 WICDecodeMetadataCacheOnDemand, decoder.GetAddressOf()),
-              "cannot open texture");
-        ComPtr<IWICBitmapFrameDecode> frame;
-        check(decoder->GetFrame(0, frame.GetAddressOf()), "cannot read texture frame");
+        std::vector<stbi_uc> encoded(static_cast<std::size_t>(length));
+        if (!input.seekg(0) ||
+            !input.read(reinterpret_cast<char*>(encoded.data()), static_cast<std::streamsize>(length)))
+            throw std::runtime_error("cannot read texture");
 
-        ComPtr<IWICFormatConverter> rgba;
-        check(factory->CreateFormatConverter(rgba.GetAddressOf()), "cannot create texture converter");
-        check(rgba->Initialize(frame.Get(), GUID_WICPixelFormat32bppRGBA, WICBitmapDitherTypeNone,
-                               nullptr, 0.0, WICBitmapPaletteTypeCustom), "cannot convert texture to RGBA");
-
-        UINT width = 0;
-        UINT height = 0;
-        check(rgba->GetSize(&width, &height), "cannot read texture dimensions");
-        constexpr auto maxBuffer = std::numeric_limits<UINT>::max();
-        if (width == 0 || height == 0 || width > maxBuffer / 4 || height > maxBuffer / (width * 4))
-            throw std::runtime_error("unsupported texture dimensions");
-
-        const UINT stride = width * 4;
-        const UINT size = stride * height;
-        TextureImage result{width, height, std::vector<std::uint8_t>(size)};
-        check(rgba->CopyPixels(nullptr, stride, size, result.pixels.data()), "cannot decode texture pixels");
-        for (UINT y = 0; y < height / 2; ++y)
+        int width = 0;
+        int height = 0;
+        const std::unique_ptr<stbi_uc, decltype(&stbi_image_free)> rgba(
+            stbi_load_from_memory(encoded.data(), static_cast<int>(length), &width, &height,
+                                  nullptr, STBI_rgb_alpha),
+            stbi_image_free);
+        if (!rgba)
         {
-            auto top = result.pixels.begin() + static_cast<std::size_t>(y) * stride;
-            auto bottom = result.pixels.begin() + static_cast<std::size_t>(height - 1 - y) * stride;
-            std::swap_ranges(top, top + stride, bottom);
+            const char* reason = stbi_failure_reason();
+            throw std::runtime_error(reason ? reason : "cannot decode texture");
+        }
+
+        const auto rows = static_cast<std::size_t>(height);
+        const auto stride = static_cast<std::size_t>(width) * STBI_rgb_alpha;
+        TextureImage result{static_cast<std::uint32_t>(width), static_cast<std::uint32_t>(height),
+                            std::vector<std::uint8_t>(stride * rows)};
+        for (std::size_t y = 0; y < rows; ++y)
+        {
+            std::copy_n(rgba.get() + (rows - 1 - y) * stride, stride,
+                        result.pixels.data() + y * stride);
         }
         return result;
     }
